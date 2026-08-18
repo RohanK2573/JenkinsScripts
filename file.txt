@@ -1,0 +1,73 @@
+stage('Calculate Deployment Hashes') {
+    steps {
+        script {
+
+            env.JAR_PATH = sh(
+                script: '''
+                    find target \
+                      -maxdepth 1 \
+                      -type f \
+                      -name 'srg-*.jar' \
+                      ! -name '*.original' \
+                    | head -1
+                ''',
+                returnStdout: true
+            ).trim()
+
+            if (!env.JAR_PATH) {
+                error('Deployment JAR not found')
+            }
+
+            env.JAR_SHA = sh(
+                script: """
+                    sha256sum '${env.JAR_PATH}' | awk '{print \$1}'
+                """,
+                returnStdout: true
+            ).trim()
+
+            /*
+             * Generate:
+             *
+             * HASH application.properties
+             * HASH scheduler.properties
+             * HASH folder/abc.properties
+             *
+             * Then encode it so it can safely travel
+             * as one Jenkins/XLD parameter.
+             */
+            env.CONFIG_HASHES_B64 = sh(
+                script: '''
+                    find deployment/config \
+                      -type f \
+                      -print0 \
+                    | sort -z \
+                    | xargs -0 sha256sum \
+                    | sed 's#deployment/config/##' \
+                    | base64 -w0
+                ''',
+                returnStdout: true
+            ).trim()
+
+            echo "JAR SHA = ${env.JAR_SHA}"
+
+            echo "Config files:"
+            findFiles(glob: 'deployment/config/**/*').each {
+                echo " - ${it.path}"
+            }
+
+            // Don't need to print encoded config hashes.
+        }
+    }
+}
+
+
+mvn --batch-mode \
+  -f xldeploy.xml \
+  -Drevision="${BUILD_VERSION}" \
+  -Dapp.version="${BUILD_VERSION}" \
+  -DdeployEnv="${DEPLOY_ENV}" \
+  -DjarSha="${JAR_SHA}" \
+  -DconfigHashes="${CONFIG_HASHES_B64}" \
+  -Pdeployment \
+  package \
+  xldeploy:import

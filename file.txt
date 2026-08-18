@@ -71,3 +71,146 @@ mvn --batch-mode \
   -Pdeployment \
   package \
   xldeploy:import
+
+
+Backupscript---
+  #!/bin/ksh
+
+set -eu
+
+# ============================================================
+# Generic pre-deployment backup script
+#
+# Parameters:
+#   $1 = Full path of current deployed JAR
+#   $2 = SHA256 of incoming JAR
+#   $3 = Current server config directory
+#   $4 = Base64 encoded config checksum manifest
+#
+# Example:
+#   backup-before-deploy.ksh \
+#     /apps/SRG/SRG.jar \
+#     abc123... \
+#     /apps/SRG/config \
+#     "<base64-config-manifest>"
+# ============================================================
+
+if [ "$#" -ne 4 ]; then
+    echo "ERROR: Expected 4 parameters"
+    echo "Usage: $0 <jar-path> <new-jar-sha> <config-dir> <config-hashes-base64>"
+    exit 1
+fi
+
+JAR_PATH="$1"
+NEW_JAR_SHA="$2"
+CONFIG_DIR="$3"
+CONFIG_HASHES_B64="$4"
+
+TIMESTAMP=$(date '+%Y%m%d_%H%M%S')
+
+echo "=========================================="
+echo "Pre-deployment backup check"
+echo "JAR    : ${JAR_PATH}"
+echo "CONFIG : ${CONFIG_DIR}"
+echo "TIME   : ${TIMESTAMP}"
+echo "=========================================="
+
+# ============================================================
+# JAR BACKUP
+# ============================================================
+
+if [ -f "${JAR_PATH}" ]; then
+
+    CURRENT_JAR_SHA=$(sha256sum "${JAR_PATH}" | awk '{print $1}')
+
+    if [ "${CURRENT_JAR_SHA}" != "${NEW_JAR_SHA}" ]; then
+
+        BACKUP_JAR="${JAR_PATH}.${TIMESTAMP}"
+
+        echo "JAR changed."
+        echo "Backing up:"
+        echo "${JAR_PATH}"
+        echo "-> ${BACKUP_JAR}"
+
+        cp -p "${JAR_PATH}" "${BACKUP_JAR}"
+
+    else
+        echo "JAR unchanged - backup skipped."
+    fi
+
+else
+    echo "JAR does not currently exist."
+    echo "Nothing to backup."
+fi
+
+
+# ============================================================
+# CONFIG BACKUP
+# ============================================================
+
+TMP_HASH_FILE="/tmp/deploy_config_hashes_$$"
+
+cleanup()
+{
+    rm -f "${TMP_HASH_FILE}"
+}
+
+trap cleanup EXIT HUP INT TERM
+
+echo "${CONFIG_HASHES_B64}" |
+    base64 -d > "${TMP_HASH_FILE}"
+
+echo ""
+echo "Checking configuration files..."
+
+while read NEW_SHA RELATIVE_FILE
+do
+
+    # Ignore empty lines
+    [ -z "${NEW_SHA}" ] && continue
+    [ -z "${RELATIVE_FILE}" ] && continue
+    case "${RELATIVE_FILE}" in
+    /*|../*|*/../*|*/..)
+        echo "ERROR: Invalid config path: ${RELATIVE_FILE}"
+        exit 1
+        ;;
+    esac
+
+    CURRENT_FILE="${CONFIG_DIR}/${RELATIVE_FILE}"
+
+    echo "Checking: ${RELATIVE_FILE}"
+
+    if [ -f "${CURRENT_FILE}" ]; then
+
+        CURRENT_SHA=$(sha256sum "${CURRENT_FILE}" | awk '{print $1}')
+
+        if [ "${CURRENT_SHA}" != "${NEW_SHA}" ]; then
+
+            BACKUP_FILE="${CURRENT_FILE}.${TIMESTAMP}"
+
+            echo "Changed: ${RELATIVE_FILE}"
+            echo "Backing up:"
+            echo "${CURRENT_FILE}"
+            echo "-> ${BACKUP_FILE}"
+
+            cp -p "${CURRENT_FILE}" "${BACKUP_FILE}"
+
+        else
+
+            echo "Unchanged: ${RELATIVE_FILE} - backup skipped."
+
+        fi
+
+    else
+
+        echo "New file: ${RELATIVE_FILE}"
+        echo "No existing file to backup."
+
+    fi
+
+done < "${TMP_HASH_FILE}"
+
+echo ""
+echo "Pre-deployment backup check completed."
+
+exit 0

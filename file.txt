@@ -214,3 +214,41 @@ echo ""
 echo "Pre-deployment backup check completed."
 
 exit 0
+#!/usr/bin/bash
+
+set -u
+
+BASEDIR=$(dirname "$(realpath "$0")")
+PID_FILE="${BASEDIR}/pid.file"
+
+MAX_RETRIES=12
+WAIT_SECONDS=5
+COUNT=1
+
+echo "Checking SRG service status..."
+
+while [ "${COUNT}" -le "${MAX_RETRIES}" ]
+do
+    if [ -f "${PID_FILE}" ]; then
+
+        PID=$(cat "${PID_FILE}")
+
+        if kill -0 "${PID}" 2>/dev/null; then
+            echo "SRG is running successfully. PID=${PID}"
+            exit 0
+        fi
+    fi
+
+    echo "SRG not ready yet. Attempt ${COUNT}/${MAX_RETRIES}"
+
+    sleep "${WAIT_SECONDS}"
+    COUNT=$((COUNT + 1))
+done
+
+echo "ERROR: SRG failed to start or is not running."
+exit 1
+
+
+
+
+

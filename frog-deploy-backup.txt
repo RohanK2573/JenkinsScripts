@@ -1,0 +1,303 @@
+Yes. Putting everything together, the flow is:
+
+release/* branch
+   ↓
+mvn clean deploy
+   ↓
+JFrog gets:
+  - JAR
+  - attached external config artifacts
+   ↓
+XLD package created
+   ↓
+current artifacts deployed normally
++
+previous JFrog artifacts referenced through file.File
+   ↓
+physical backup copy placed on target server
+
+1. pom.xml — attach external configs
+
+Keep your existing distributionManagement.
+
+Add this under <build><plugins>:
+
+<plugin>
+    <groupId>org.codehaus.mojo</groupId>
+    <artifactId>build-helper-maven-plugin</artifactId>
+    <version>3.6.1</version>
+    <executions>
+        <execution>
+            <id>attach-deployment-configs</id>
+            <phase>package</phase>
+            <goals>
+                <goal>attach-artifact</goal>
+            </goals>
+            <configuration>
+                <artifacts>
+                    <artifact>
+                        <file>
+                            ${project.basedir}/deployment/config/application.properties
+                        </file>
+                        <type>properties</type>
+                        <classifier>application</classifier>
+                    </artifact>
+                    <artifact>
+                        <file>
+                            ${project.basedir}/deployment/config/scheduler.properties
+                        </file>
+                        <type>properties</type>
+                        <classifier>scheduler</classifier>
+                    </artifact>
+                    <artifact>
+                        <file>
+                            ${project.basedir}/deployment/config/logback.xml
+                        </file>
+                        <type>xml</type>
+                        <classifier>logback</classifier>
+                    </artifact>
+                </artifacts>
+            </configuration>
+        </execution>
+    </executions>
+</plugin>
+
+With:
+
+groupId    = com.socgen.lms
+artifactId = srg
+version    = 2.4.8
+
+JFrog should contain roughly:
+
+com/socgen/lms/srg/2.4.8/
+srg-2.4.8.jar
+srg-2.4.8.pom
+srg-2.4.8-application.properties
+srg-2.4.8-scheduler.properties
+srg-2.4.8-logback.xml
+
+The configs remain external to the JAR.
+
+⸻
+
+2. Jenkins — install normally, deploy for release
+
+Your current Build/Test stage can become:
+
+stage('Build and Test') {
+    steps {
+        withMaven(
+            maven: 'maven-3.9.0',
+            jdk: 'jdk-17.0.1+12'
+        ) {
+            script {
+                def mavenGoal = 'install'
+                if (env.BRANCH_NAME?.startsWith('release/')) {
+                    mavenGoal = 'deploy'
+                }
+                sh """
+                    set -eu
+                    : "\${APP_VERSION:?APP_VERSION is not set}"
+                    echo "Branch             : ${env.BRANCH_NAME}"
+                    echo "Application version: \${APP_VERSION}"
+                    echo "Maven goal         : ${mavenGoal}"
+                    mvn --batch-mode \
+                        -Drevision="\${APP_VERSION}" \
+                        -Pjacoco \
+                        clean ${mavenGoal}
+                """
+            }
+        }
+    }
+}
+
+Behaviour:
+
+Branch	Command	JFrog
+feature/*	clean install	No publish
+main	clean install	No publish
+release/*	clean deploy	Publish
+
+On a release branch, the single mvn clean deploy publishes both the JAR and the attached configs.
+
+You do not need a separate jf rt upload stage.
+
+Your Sonar stage can remain:
+
+stage('SonarQube') {
+    steps {
+        withMaven(
+            maven: 'maven-3.9.0',
+            jdk: 'jdk-21.0.9+10'
+        ) {
+            withSonarQubeEnv('SONAR_DSP_BATCH') {
+                sh '''
+                    set -eu
+                    mvn --batch-mode \
+                        -Drevision="${APP_VERSION}" \
+                        -Pjacoco \
+                        sonar:sonar
+                '''
+            }
+        }
+    }
+}
+
+clean deploy already goes through package/install, so your target/ outputs are still available for later stages.
+
+⸻
+
+3. Keep your existing XLD deployables
+
+Your normal current artifacts should continue to use your existing separate batch.Binary definitions.
+
+Conceptually:
+
+<batch.Binary
+    name="SRG.jar"
+    groupId="com.socgen.lms"
+    artifactId="srg"
+    artifactType="jar">
+    <scanPlaceholders>false</scanPlaceholders>
+    <tags>
+        <value>Srg</value>
+    </tags>
+    <createTargetPath>true</createTargetPath>
+    <targetDirectory>
+        ${deployed.container.home}/lib
+    </targetDirectory>
+</batch.Binary>
+
+And your existing batch.Binary entries for:
+
+application.properties
+scheduler.properties
+
+remain unchanged.
+
+⸻
+
+4. Add backup file.File deployables to xldeploy.xml
+
+For one previous version, conceptually add:
+
+<!-- PREVIOUS JAR -->
+<file.File name="SRG-JAR-Backup">
+    <fileUri>
+        ${previous.jar.uri}
+    </fileUri>
+    <targetPath>
+        ${deployed.container.home}/backup/SRG-${previous.version}.jar
+    </targetPath>
+</file.File>
+<!-- PREVIOUS application.properties -->
+<file.File name="Application-Properties-Backup">
+    <fileUri>
+        ${previous.application.uri}
+    </fileUri>
+    <targetPath>
+        ${deployed.container.home}/backup/application.properties.${previous.version}
+    </targetPath>
+</file.File>
+<!-- PREVIOUS scheduler.properties -->
+<file.File name="Scheduler-Properties-Backup">
+    <fileUri>
+        ${previous.scheduler.uri}
+    </fileUri>
+    <targetPath>
+        ${deployed.container.home}/backup/scheduler.properties.${previous.version}
+    </targetPath>
+</file.File>
+
+For example when deploying 2.4.8:
+
+CURRENT  = 2.4.8
+PREVIOUS = 2.4.7
+
+the previous artifact URLs would point to:
+
+.../com/socgen/lms/srg/2.4.7/srg-2.4.7.jar
+.../com/socgen/lms/srg/2.4.7/
+    srg-2.4.7-application.properties
+.../com/socgen/lms/srg/2.4.7/
+    srg-2.4.7-scheduler.properties
+
+⸻
+
+5. Pass those values while creating the XLD package
+
+Your XLD import command would become conceptually:
+
+mvn --batch-mode \
+    -f xldeploy.xml \
+    -Drevision="${APP_VERSION}" \
+    -Dapp.version="${APP_VERSION}" \
+    -Dprevious.version="${PREVIOUS_VERSION}" \
+    -Dprevious.jar.uri="${PREVIOUS_JAR_URI}" \
+    -Dprevious.application.uri="${PREVIOUS_APPLICATION_URI}" \
+    -Dprevious.scheduler.uri="${PREVIOUS_SCHEDULER_URI}" \
+    -Pdeployment \
+    package \
+    xldeploy:import
+
+You can build those URLs in Jenkins from the known previous version.
+
+For example:
+
+environment {
+    JFROG_BASE =
+        'https://dsp-artifacts.fr.world.socgen:443/artifactory/<release-repository>'
+}
+
+Then:
+
+script {
+    def previousVersion = env.PREVIOUS_VERSION
+    env.PREVIOUS_JAR_URI =
+        "${env.JFROG_BASE}/com/socgen/lms/srg/${previousVersion}/srg-${previousVersion}.jar"
+    env.PREVIOUS_APPLICATION_URI =
+        "${env.JFROG_BASE}/com/socgen/lms/srg/${previousVersion}/srg-${previousVersion}-application.properties"
+    env.PREVIOUS_SCHEDULER_URI =
+        "${env.JFROG_BASE}/com/socgen/lms/srg/${previousVersion}/srg-${previousVersion}-scheduler.properties"
+}
+
+⸻
+
+6. End result
+
+Release 2.4.7:
+
+Jenkins
+   ↓
+mvn clean deploy
+JFrog
+└── 2.4.7
+    ├── srg-2.4.7.jar
+    ├── srg-2.4.7-application.properties
+    └── srg-2.4.7-scheduler.properties
+
+Later release 2.4.8:
+
+XLD package 2.4.8
+Current:
+batch.Binary → 2.4.8
+Backup:
+file.File → JFrog 2.4.7
+
+Target:
+
+SRG/
+├── lib/
+│   └── SRG.jar                       ← 2.4.8
+│
+├── conf/
+│   ├── application.properties        ← 2.4.8
+│   └── scheduler.properties          ← 2.4.8
+│
+└── backup/
+    ├── SRG-2.4.7.jar
+    ├── application.properties.2.4.7
+    └── scheduler.properties.2.4.7
+
+One thing I would verify with Wassim before putting the XLD XML into production: whether your installed Deploy version expects the exact tags <fileUri> and <targetPath> for file.File. The overall architecture above is correct, but your environment uses custom batch.* types and an older Deploy Maven plugin, so the exact file.File XML schema should come from your installed CI type/support team rather than us guessing that last syntax detail.

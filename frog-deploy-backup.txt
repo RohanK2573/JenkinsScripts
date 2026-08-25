@@ -301,3 +301,70 @@ SRG/
     └── scheduler.properties.2.4.7
 
 One thing I would verify with Wassim before putting the XLD XML into production: whether your installed Deploy version expects the exact tags <fileUri> and <targetPath> for file.File. The overall architecture above is correct, but your environment uses custom batch.* types and an older Deploy Maven plugin, so the exact file.File XML schema should come from your installed CI type/support team rather than us guessing that last syntax detail.
+
+
+stage('Create and Import XL Deploy Package') {
+    when {
+        expression {
+            env.BRANCH_NAME?.startsWith('release/')
+        }
+    }
+
+    steps {
+        script {
+
+            def previousVersion = params.PREVIOUS_VERSION?.trim()
+
+            def jfrogBase =
+                'https://dsp-artifacts.fr.world.socgen:443/artifactory'
+
+            def jfrogRepo =
+                'YOUR-MAVEN-RELEASE-REPO'
+
+            def artifactPath =
+                'com/socgen/lms/srg'
+
+            if (previousVersion) {
+
+                def previousJarUri =
+                    "${jfrogBase}/${jfrogRepo}/${artifactPath}/${previousVersion}/srg-${previousVersion}.jar"
+
+                def previousApplicationUri =
+                    "${jfrogBase}/${jfrogRepo}/${artifactPath}/${previousVersion}/srg-${previousVersion}-application.properties"
+
+                def previousSchedulerUri =
+                    "${jfrogBase}/${jfrogRepo}/${artifactPath}/${previousVersion}/srg-${previousVersion}-scheduler.properties"
+
+                sh """
+                    mvn --batch-mode \
+                        -f xldeploy.xml \
+                        -Drevision="\${APP_VERSION}" \
+                        -Dapp.version="\${APP_VERSION}" \
+                        -Dbackup.enabled=true \
+                        -Dprevious.version="${previousVersion}" \
+                        -Dprevious.jar.uri="${previousJarUri}" \
+                        -Dprevious.application.uri="${previousApplicationUri}" \
+                        -Dprevious.scheduler.uri="${previousSchedulerUri}" \
+                        -Pdeployment \
+                        package \
+                        xldeploy:import
+                """
+
+            } else {
+
+                echo 'No previous version provided - first deployment, skipping backup'
+
+                sh '''
+                    mvn --batch-mode \
+                        -f xldeploy.xml \
+                        -Drevision="${APP_VERSION}" \
+                        -Dapp.version="${APP_VERSION}" \
+                        -Dbackup.enabled=false \
+                        -Pdeployment \
+                        package \
+                        xldeploy:import
+                '''
+            }
+        }
+    }
+}
